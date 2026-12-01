@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"slices"
@@ -26,6 +27,7 @@ type Target interface {
 	Start(names ...string) error
 	Stop(name string) error
 	Restart(name string) error
+	SetDir(name, dir string) error
 }
 
 // Info is what a Server says about its session besides the processes.
@@ -236,11 +238,19 @@ func (s *Server) act(req Request) error {
 	if len(req.Names) == 0 {
 		return fmt.Errorf("no projects to %s", req.Op)
 	}
+	if req.Op != OpStart {
+		// Before any dir is set: a request that fails changes nothing.
+		if err := s.checkNames(req.Names); err != nil {
+			return err
+		}
+	}
+	if req.Op != OpStop {
+		if err := s.setDirs(req.Dirs, req.Op == OpStart); err != nil {
+			return err
+		}
+	}
 	if req.Op == OpStart {
 		return s.target.Start(req.Names...) // also groups, and projects not in the session yet
-	}
-	if err := s.checkNames(req.Names); err != nil {
-		return err
 	}
 	for _, n := range req.Names {
 		var err error
@@ -273,6 +283,7 @@ func (s *Server) status() Status {
 			Restarts:  in.Restarts,
 			Errors:    in.Errors,
 			Args:      in.Args,
+			Dir:       in.Dir,
 			Ports:     listening[in.Name],
 		}
 		if l := s.info.Labels[in.Name]; l != "" {
@@ -317,6 +328,29 @@ func (s *Server) ports(pids map[string][]int) map[string][]int {
 		slices.Sort(ps)
 	}
 	return out
+}
+
+// setDirs sets the directories projects run in (--worktree), by project.
+// With skipRunning (start), projects running already are left alone: start
+// doesn't restart them, and they shouldn't move on a later restart either,
+// e.g. a dependency the user runs from the main checkout. restart
+// --worktree moves those.
+func (s *Server) setDirs(dirs map[string]string, skipRunning bool) error {
+	running := map[string]bool{}
+	if skipRunning && len(dirs) > 0 {
+		for _, in := range s.target.Processes() {
+			running[in.Name] = in.State.Alive()
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(dirs)) {
+		if running[name] {
+			continue
+		}
+		if err := s.target.SetDir(name, dirs[name]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkNames reports names that aren't projects of the session.
